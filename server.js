@@ -780,7 +780,7 @@ async function ensurePdfCached(req) {
     let buf;
     if (tgMsg) {
       const c = await ensureClient();
-      const msg = await fetchMessageById(c, tgChat || DEFAULT_CHANNEL_ID, parseInt(tgMsg, 10));
+      const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
       if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
       buf = await c.downloadMedia(msg, {});
       if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
