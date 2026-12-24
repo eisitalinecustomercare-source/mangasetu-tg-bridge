@@ -85,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.1.0',
+    version: '2.2.0',
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
@@ -666,7 +666,7 @@ setInterval(() => {
 
 // ==================== LARGE PDF HD STREAM ENGINE (v2.1, >35 MB -> 250 MB) ====================
 const PDF_CACHE_DIR = '/tmp/ms_pdf_cache';
-const MAX_PDF_CACHE_BYTES = 250 * 1024 * 1024; // Keep Render /tmp lean
+const MAX_PDF_CACHE_BYTES = 350 * 1024 * 1024; // Keep Render /tmp lean
 const MIN_PAGE_JPEG_BYTES = 4096;
 const _pdfMetaMem = new Map(); // cacheKey -> { filePath, streams, lastUsed }
 const _pdfInFlight = new Map(); // cacheKey -> Promise
@@ -772,20 +772,42 @@ async function ensurePdfCached(req) {
     existing.lastUsed = Date.now();
     return existing;
   }
-  if (_pdfInFlight.has(cacheKey)) return _pdfInFlight.get(cacheKey);
+  if (_pdfInFlight.has(cacheKey)) {
+    const inflight = _pdfInFlight.get(cacheKey);
+    if (Date.now() - (inflight.startedAt || 0) < 90000) return inflight.promise;
+    _pdfInFlight.delete(cacheKey);
+  }
 
   const task = (async () => {
     const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
     const filePath = path.join(PDF_CACHE_DIR, `${hash}.pdf`);
-    let buf;
+    let buf = null;
     if (tgMsg) {
-      const c = await ensureClient();
-      const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
-      if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
-      buf = await c.downloadMedia(msg, {});
-      if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+      // Fast path: fetch from Cloudflare Edge Cache (~2s for 41 MB vs ~40s over MTProto!)
+      try {
+        const cfPath = tgChat ? `/tg/${encodeURIComponent(tgChat)}/${encodeURIComponent(tgMsg)}` : `/tg-msg/${encodeURIComponent(tgMsg)}`;
+        const cfCtrl = new AbortController();
+        const cfTimer = setTimeout(() => cfCtrl.abort(), 20000);
+        const cfResp = await fetch(`${CF_CDN_BASE}${cfPath}`, { redirect: 'follow', signal: cfCtrl.signal });
+        clearTimeout(cfTimer);
+        if (cfResp.ok) {
+          const arr = await cfResp.arrayBuffer();
+          if (arr && arr.byteLength > 1000) buf = Buffer.from(arr);
+        }
+      } catch {}
+      // Fallback: direct Telegram MTProto download
+      if (!buf) {
+        const c = await ensureClient();
+        const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
+        if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
+        buf = await c.downloadMedia(msg, {});
+        if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+      }
     } else {
-      const resp = await fetch(pdfUrl, { redirect: 'follow' });
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 45000);
+      const resp = await fetch(pdfUrl, { redirect: 'follow', signal: ctrl.signal });
+      clearTimeout(timer);
       if (!resp.ok) throw Object.assign(new Error(`Upstream PDF HTTP ${resp.status}`), { status: resp.status });
       const arr = await resp.arrayBuffer();
       buf = Buffer.from(arr);
@@ -800,7 +822,7 @@ async function ensurePdfCached(req) {
     return meta;
   })().finally(() => _pdfInFlight.delete(cacheKey));
 
-  _pdfInFlight.set(cacheKey, task);
+  _pdfInFlight.set(cacheKey, { startedAt: Date.now(), promise: task });
   return task;
 }
 
@@ -829,10 +851,13 @@ app.get('/pdf-page/:pageNum', async (req, res) => {
     if (p > meta.streams.length) return res.status(404).send('Page out of range');
     const s = meta.streams[p - 1];
     const len = s.end - s.start;
-    const fd = fs.openSync(meta.filePath, 'r');
+    const fh = await fs.promises.open(meta.filePath, 'r');
     const slice = Buffer.allocUnsafe(len);
-    fs.readSync(fd, slice, 0, len, s.start);
-    fs.closeSync(fd);
+    try {
+      await fh.read(slice, 0, len, s.start);
+    } finally {
+      await fh.close();
+    }
     const out = s.a85 ? decodeAscii85Node(slice, 0, slice.length) : slice;
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Content-Length', String(out.length));
@@ -845,5 +870,5 @@ app.get('/pdf-page/:pageNum', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.1] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.2] Listening on port ${PORT}`);
 });
