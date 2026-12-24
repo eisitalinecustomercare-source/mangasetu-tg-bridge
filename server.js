@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import express from 'express';
 import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
@@ -82,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.0.0',
+    version: '2.1.0',
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
@@ -660,6 +663,187 @@ setInterval(() => {
   }
 }, 10 * 60 * 1000);
 
+
+// ==================== LARGE PDF HD STREAM ENGINE (v2.1, >35 MB -> 250 MB) ====================
+const PDF_CACHE_DIR = '/tmp/ms_pdf_cache';
+const MAX_PDF_CACHE_BYTES = 250 * 1024 * 1024; // Keep Render /tmp lean
+const MIN_PAGE_JPEG_BYTES = 4096;
+const _pdfMetaMem = new Map(); // cacheKey -> { filePath, streams, lastUsed }
+const _pdfInFlight = new Map(); // cacheKey -> Promise
+
+try { fs.mkdirSync(PDF_CACHE_DIR, { recursive: true }); } catch {}
+
+function decodeAscii85Node(buf, start, end) {
+  const out = [];
+  let tuple = 0, count = 0;
+  for (let i = start; i < end; i++) {
+    const c = buf[i];
+    if (c <= 32) continue;
+    if (c === 126) break; // '~>'
+    if (c === 122 && count === 0) { out.push(0, 0, 0, 0); continue; }
+    if (c < 33 || c > 117) continue;
+    tuple = tuple * 85 + (c - 33);
+    count++;
+    if (count === 5) {
+      out.push((tuple >>> 24) & 255, (tuple >>> 16) & 255, (tuple >>> 8) & 255, tuple & 255);
+      tuple = 0; count = 0;
+    }
+  }
+  if (count > 1) {
+    for (let j = count; j < 5; j++) tuple = tuple * 85 + 84;
+    if (count >= 2) out.push((tuple >>> 24) & 255);
+    if (count >= 3) out.push((tuple >>> 16) & 255);
+    if (count >= 4) out.push((tuple >>> 8) & 255);
+  }
+  return Buffer.from(out);
+}
+
+function findPdfImageStreamsNode(buf) {
+  const streams = [];
+  const streamTok = Buffer.from('stream');
+  const endTok = Buffer.from('endstream');
+  let pos = 0;
+  while (pos < buf.length - 12) {
+    const idx = buf.indexOf(streamTok, pos);
+    if (idx < 0) break;
+    const prev = idx > 0 ? buf[idx - 1] : 10;
+    if (prev !== 10 && prev !== 13 && prev !== 62 && prev !== 32) { pos = idx + 6; continue; }
+    let sStart = idx + 6;
+    if (buf[sStart] === 13 && buf[sStart + 1] === 10) sStart += 2;
+    else if (buf[sStart] === 10 || buf[sStart] === 13) sStart += 1;
+    else { pos = idx + 6; continue; }
+
+    const dictStr = buf.subarray(Math.max(0, idx - 420), idx).toString('latin1');
+    if (!dictStr.includes('/DCTDecode')) { pos = sStart; continue; }
+    const isA85 = dictStr.includes('/ASCII85Decode');
+
+    const endIdx = buf.indexOf(endTok, sStart + 16);
+    if (endIdx < 0) break;
+    let sEnd = endIdx;
+    while (sEnd > sStart && (buf[sEnd - 1] === 10 || buf[sEnd - 1] === 13)) sEnd--;
+
+    if (sEnd - sStart >= MIN_PAGE_JPEG_BYTES) {
+      if (!isA85 && buf[sStart] === 0xFF && buf[sStart + 1] === 0xD8) {
+        streams.push({ start: sStart, end: sEnd, a85: false });
+      } else if (isA85) {
+        streams.push({ start: sStart, end: sEnd, a85: true });
+      }
+    }
+    pos = endIdx + 9;
+  }
+  return streams;
+}
+
+function prunePdfCache() {
+  try {
+    const entries = [..._pdfMetaMem.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    let total = 0;
+    for (const [, v] of entries) total += v.size || 0;
+    for (const [k, v] of entries) {
+      if (total <= MAX_PDF_CACHE_BYTES) break;
+      try { fs.unlinkSync(v.filePath); } catch {}
+      _pdfMetaMem.delete(k);
+      total -= v.size || 0;
+    }
+  } catch {}
+}
+
+async function ensurePdfCached(req) {
+  const secretOk = checkBridgeSecret(req);
+  if (!secretOk) {
+    const err = new Error('Unauthorized');
+    err.status = 401;
+    throw err;
+  }
+  const pdfUrl = String(req.query.url || '').trim();
+  const tgMsg = String(req.query.tgMsg || '').trim();
+  const tgChat = String(req.query.tgChat || '').trim();
+  let cacheKey = '';
+  if (tgMsg) cacheKey = `tg:${tgChat || 'default'}:${tgMsg}`;
+  else if (pdfUrl) cacheKey = `url:${pdfUrl}`;
+  else {
+    const err = new Error('Missing url or tgMsg query param');
+    err.status = 400;
+    throw err;
+  }
+
+  const existing = _pdfMetaMem.get(cacheKey);
+  if (existing && fs.existsSync(existing.filePath)) {
+    existing.lastUsed = Date.now();
+    return existing;
+  }
+  if (_pdfInFlight.has(cacheKey)) return _pdfInFlight.get(cacheKey);
+
+  const task = (async () => {
+    const hash = crypto.createHash('sha1').update(cacheKey).digest('hex');
+    const filePath = path.join(PDF_CACHE_DIR, `${hash}.pdf`);
+    let buf;
+    if (tgMsg) {
+      const c = await ensureClient();
+      const msg = await fetchMessageById(c, tgChat || DEFAULT_CHANNEL_ID, parseInt(tgMsg, 10));
+      if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
+      buf = await c.downloadMedia(msg, {});
+      if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+    } else {
+      const resp = await fetch(pdfUrl, { redirect: 'follow' });
+      if (!resp.ok) throw Object.assign(new Error(`Upstream PDF HTTP ${resp.status}`), { status: resp.status });
+      const arr = await resp.arrayBuffer();
+      buf = Buffer.from(arr);
+    }
+    if (!buf || buf.length < 1000) throw Object.assign(new Error('Downloaded PDF empty/invalid'), { status: 502 });
+    const streams = findPdfImageStreamsNode(buf);
+    if (!streams.length) throw Object.assign(new Error('No embedded JPEG pages found'), { status: 422 });
+    fs.writeFileSync(filePath, buf);
+    const meta = { filePath, streams, size: buf.length, lastUsed: Date.now() };
+    _pdfMetaMem.set(cacheKey, meta);
+    prunePdfCache();
+    return meta;
+  })().finally(() => _pdfInFlight.delete(cacheKey));
+
+  _pdfInFlight.set(cacheKey, task);
+  return task;
+}
+
+function checkBridgeSecret(req) {
+  if (!BRIDGE_SECRET) return true;
+  const hdr = String(req.headers['x-mangasetu-secret'] || req.headers['x-bridge-secret'] || req.query.secret || '').trim();
+  return hdr === BRIDGE_SECRET;
+}
+
+app.get('/pdf-meta', async (req, res) => {
+  try {
+    const meta = await ensurePdfCached(req);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-MangaSetu-Origin', 'render-bridge');
+    return res.json({ ok: true, pages: meta.streams.length, mode: 'stream', encoding: 'jpeg', sizeBytes: meta.size, origin: 'render-bridge' });
+  } catch (e) {
+    return res.status(e.status || 500).json({ ok: false, fallback: 'pdf', error: String(e.message || e) });
+  }
+});
+
+app.get('/pdf-page/:pageNum', async (req, res) => {
+  try {
+    const p = parseInt(req.params.pageNum, 10);
+    if (!p || p < 1) return res.status(400).send('Invalid page number');
+    const meta = await ensurePdfCached(req);
+    if (p > meta.streams.length) return res.status(404).send('Page out of range');
+    const s = meta.streams[p - 1];
+    const len = s.end - s.start;
+    const fd = fs.openSync(meta.filePath, 'r');
+    const slice = Buffer.allocUnsafe(len);
+    fs.readSync(fd, slice, 0, len, s.start);
+    fs.closeSync(fd);
+    const out = s.a85 ? decodeAscii85Node(slice, 0, slice.length) : slice;
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Content-Length', String(out.length));
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-MangaSetu-Origin', 'render-bridge');
+    return res.end(out);
+  } catch (e) {
+    return res.status(e.status || 500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.0] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.1] Listening on port ${PORT}`);
 });
