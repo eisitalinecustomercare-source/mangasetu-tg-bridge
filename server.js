@@ -85,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.2.0',
+    version: '2.3.0',
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
@@ -252,9 +252,20 @@ function parseTelegramLinks(text) {
 }
 
 function extractChapterInfo(filename) {
-  const clean = String(filename || '').replace(/\.pdf$/i, '');
-  // Range like 1-10 or Ch 11-20
-  let m = clean.match(/(?:ch(?:apter|s)?[\s._-]*)?(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)/i);
+  const clean = String(filename || '').replace(/\.pdf$/i, '').trim();
+  // 1. Explicit bracket prefix like [000], [369.1], [1-10]
+  let m = clean.match(/^\[\s*(\d+(?:\.\d+)?)\s*(?:-|–|—)\s*(\d+(?:\.\d+)?)\s*\]/);
+  if (m) {
+    const s = parseFloat(m[1]), e = parseFloat(m[2]);
+    if (!isNaN(s) && !isNaN(e) && e > s) return { number: s, endNumber: e, label: `${s}-${e}` };
+  }
+  m = clean.match(/^\[\s*(?:ch(?:apter)?[\s._-]*)?(\d+(?:\.\d+)?)\s*\]/i);
+  if (m) {
+    const n = parseFloat(m[1]);
+    if (!isNaN(n)) return { number: n, endNumber: null, label: '' };
+  }
+  // 2. Range like Ch 1-10 or 11-20
+  m = clean.match(/(?:ch(?:apter|s)?[\s._-]*)?(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)/i);
   if (m) {
     const startNum = parseFloat(m[1]);
     const endNum = parseFloat(m[2]);
@@ -262,13 +273,17 @@ function extractChapterInfo(filename) {
       return { number: startNum, endNumber: endNum, label: `${startNum}-${endNum}` };
     }
   }
-  m = clean.match(/(?:ch(?:apter)?[\s._-]*)(\d+(?:\.\d+)?)/i);
+  // 3. Explicit Ch/Chapter/Ep keyword (including Chapter 0 / 000 / 369.1)
+  m = clean.match(/(?:ch(?:apter)?|ep(?:isode)?)[\s._#-]*(\d+(?:\.\d+)?)/i);
   if (m) {
-    return { number: parseFloat(m[1]), endNumber: null, label: '' };
+    const n = parseFloat(m[1]);
+    if (!isNaN(n)) return { number: n, endNumber: null, label: '' };
   }
+  // 4. Fallback: first number in filename (supports 0 / 000 / decimals)
   m = clean.match(/(\d+(?:\.\d+)?)/);
   if (m) {
-    return { number: parseFloat(m[1]), endNumber: null, label: '' };
+    const n = parseFloat(m[1]);
+    if (!isNaN(n)) return { number: n, endNumber: null, label: '' };
   }
   return null;
 }
@@ -548,8 +563,7 @@ async function handleBotUpdate(upd) {
         const doneMsg =
           `✅ Done! "${target.title}" updated!\n` +
           `➕ New Added: ${added}\n` +
-          `🔄 Replaced/Migrated: ${replaced}\n` +
-          `📚 Total Chapters: ${target.chapters.length}` +
+          `🔄 Replaced/Migrated: ${replaced}` +
           (added > 0 ? `\n🔔 Push notification sent!` : '');
         if (chatId && msgId) await editTgText(chatId, msgId, doneMsg);
         else await sendTgText(chatId, doneMsg);
@@ -869,6 +883,62 @@ app.get('/pdf-page/:pageNum', async (req, res) => {
   }
 });
 
+
+// ==================== READ-ONLY TELEGRAM RANGE SCANNER FOR APP ADMIN BULK IMPORT (v2.3) ====================
+app.options('/tg-scan', (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  return res.status(204).end();
+});
+
+app.get('/tg-scan', async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  try {
+    const startId = parseInt(String(req.query.start || ''), 10);
+    const endId = parseInt(String(req.query.end || req.query.start || ''), 10);
+    const rawChat = String(req.query.chatId || '').trim();
+    if (!startId || !endId || startId < 1 || endId < 1) {
+      return res.status(400).json({ ok: false, error: 'Invalid start/end message IDs' });
+    }
+    const minId = Math.min(startId, endId);
+    const maxId = Math.max(startId, endId);
+    const span = maxId - minId + 1;
+    if (span > 500) {
+      return res.status(400).json({ ok: false, error: `Max 500 messages per batch (requested ${span})` });
+    }
+    const c = await ensureClient();
+    const targetChat = rawChat || DEFAULT_CHAT_ID;
+    const ids = [];
+    for (let id = minId; id <= maxId; id++) ids.push(id);
+    const msgs = await fetchMessagesByIds(c, targetChat, ids);
+    const pdfMsgs = msgs.filter(isPdfMessage).sort((a, b) => a.id - b.id);
+    const items = [];
+    for (const m of pdfMsgs) {
+      const fileName = getDocumentFilename(m);
+      const caption = String(m.message || '').trim();
+      const info = extractChapterInfo(fileName) || extractChapterInfo(caption);
+      const size = m.document && m.document.size ? Number(m.document.size) : 0;
+      items.push({
+        msgId: m.id,
+        fileName,
+        number: info ? info.number : null,
+        label: info ? (info.label || '') : '',
+        url: buildCdnUrl(targetChat, m.id),
+        size
+      });
+    }
+    items.sort((a, b) => {
+      const an = (a.number !== null && !isNaN(a.number)) ? a.number : 999999;
+      const bn = (b.number !== null && !isNaN(b.number)) ? b.number : 999999;
+      return an - bn || a.msgId - b.msgId;
+    });
+    return res.json({ ok: true, scanned: span, found: items.length, items });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.2] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.3] Listening on port ${PORT}`);
 });
