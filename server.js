@@ -9,6 +9,20 @@ const BOT_TOKEN = String(process.env.TG_BOT_TOKEN || '').trim();
 const DEFAULT_CHAT_ID = String(process.env.TG_CHANNEL_ID || '').trim();
 const BRIDGE_SECRET = String(process.env.BRIDGE_SECRET || '').trim();
 
+// MangaSetu Admin Bot Config
+const ADMIN_TG_IDS = String(process.env.ADMIN_TG_IDS || '5195665501')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const MANGASETU_GAS_URL = String(
+  process.env.MANGASETU_GAS_URL ||
+    'https://script.google.com/macros/s/AKfycbxplnf7Kpz1397ZhwiN4syHz1edgZFThXYBXHA2ntUPjrWdQcaREXCNKPMR91c4MyyA/exec'
+).trim();
+const CF_CDN_BASE = String(
+  process.env.CF_CDN_BASE || 'https://mangasetu-cdn.eisitalinecustomercare.workers.dev'
+).replace(/\/+$/, '');
+const ADMIN_EMAIL = String(process.env.ADMIN_EMAIL || 'eisitalinecustomercare@gmail.com').trim();
+
 const app = express();
 const startedAt = Date.now();
 
@@ -62,36 +76,70 @@ function checkAuth(req, res) {
   return true;
 }
 
-// Keep-Alive Health Endpoint (for UptimeRobot + Cloudflare Cron)
+// ==================== KEEP-ALIVE HEALTH ENDPOINT ====================
 app.get(['/', '/health', '/ping'], async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
+    version: '2.0.0',
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
+    botPolling: botPollingActive,
     lastError: lastError || undefined
   });
 });
 
-async function fetchMessageById(c, rawChatId, msgId) {
+// ==================== GRAMJS MESSAGE & STREAMING HELPERS ====================
+async function fetchMessagesByIds(c, rawChatId, msgIds) {
   const s = String(rawChatId || '').trim();
-  if (s.startsWith('-100') || s.startsWith('@')) {
-    const peer = /^-?\d+$/.test(s) ? Number(s) : s;
-    const msgs = await c.getMessages(peer, { ids: [msgId] });
-    return msgs && msgs[0];
+  const results = [];
+  // Fetch in chunks of 100 (MTProto limit per call)
+  for (let i = 0; i < msgIds.length; i += 100) {
+    const batch = msgIds.slice(i, i + 100);
+    let msgs = null;
+    if (s.startsWith('-100') || s.startsWith('@')) {
+      const peer = /^-?\d+$/.test(s) ? Number(s) : s;
+      msgs = await c.getMessages(peer, { ids: batch });
+    } else {
+      try {
+        msgs = await c.getMessages(undefined, { ids: batch });
+      } catch (_) {}
+      if ((!msgs || !msgs.some(Boolean)) && s) {
+        const peer = /^-?\d+$/.test(s) ? Number(s) : s;
+        msgs = await c.getMessages(peer, { ids: batch });
+      }
+    }
+    if (Array.isArray(msgs)) {
+      for (const m of msgs) {
+        if (m) results.push(m);
+      }
+    }
   }
-  try {
-    const msgs = await c.getMessages(undefined, { ids: [msgId] });
-    if (msgs && msgs[0]) return msgs[0];
-  } catch (_) {}
-  if (s) {
-    const peer = /^-?\d+$/.test(s) ? Number(s) : s;
-    const msgs = await c.getMessages(peer, { ids: [msgId] });
-    return msgs && msgs[0];
+  return results;
+}
+
+async function fetchMessageById(c, rawChatId, msgId) {
+  const msgs = await fetchMessagesByIds(c, rawChatId, [msgId]);
+  return msgs[0] || null;
+}
+
+function getDocumentFilename(msg) {
+  const doc = msg && msg.document;
+  if (!doc) return '';
+  const attrs = doc.attributes || [];
+  for (const a of attrs) {
+    if (a && a.fileName) return String(a.fileName);
   }
-  return null;
+  return '';
+}
+
+function isPdfMessage(msg) {
+  if (!msg || !msg.document) return false;
+  const mime = String(msg.document.mimeType || '').toLowerCase();
+  const fname = getDocumentFilename(msg).toLowerCase();
+  return mime === 'application/pdf' || fname.endsWith('.pdf');
 }
 
 async function streamTelegramMessage(req, res, rawChatId, rawMsgId) {
@@ -152,8 +200,460 @@ app.all('/tg-msg/:msgId', (req, res) => {
   return streamTelegramMessage(req, res, DEFAULT_CHAT_ID, req.params.msgId);
 });
 
-ensureClient().catch(err => console.warn('[Startup GramJS]', err.message));
+// ==================== TELEGRAM ADMIN BOT (PASTE & RANGE BULK IMPORT) ====================
+let botPollingActive = false;
+let botUpdateOffset = 0;
 
+// Pending import sessions keyed by admin Telegram user ID
+// { chatId, items: [{ msgId, chatId, filename, size, number, endNumber, label, url }], seriesCache: [...], createdAt }
+const pendingImports = new Map();
+
+async function tgBotApi(method, payload = null) {
+  const url = `https://api.telegram.org/bot${BOT_TOKEN}/${method}`;
+  const opts = payload
+    ? {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    : { method: 'GET' };
+  const res = await fetch(url, opts);
+  return res.json();
+}
+
+async function sendTgText(chatId, text, replyMarkup = undefined) {
+  const body = { chat_id: chatId, text, disable_web_page_preview: true };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  return tgBotApi('sendMessage', body);
+}
+
+async function editTgText(chatId, messageId, text, replyMarkup = undefined) {
+  const body = { chat_id: chatId, message_id: messageId, text, disable_web_page_preview: true };
+  if (replyMarkup) body.reply_markup = replyMarkup;
+  return tgBotApi('editMessageText', body);
+}
+
+function parseTelegramLinks(text) {
+  const links = [];
+  const str = String(text || '');
+  // Matches https://t.me/c/<internalId>/<msgId> or https://t.me/<username>/<msgId>
+  const re = /https?:\/\/(?:t\.me|telegram\.me)\/(?:c\/(\d+)|([a-zA-Z0-9_]{4,}))\/(\d+)/gi;
+  let m;
+  while ((m = re.exec(str)) !== null) {
+    const msgId = parseInt(m[3], 10);
+    if (!msgId || isNaN(msgId)) continue;
+    const chatId = m[1] ? `-100${m[1]}` : `@${m[2]}`;
+    links.push({ chatId, msgId });
+  }
+  return links;
+}
+
+function extractChapterInfo(filename) {
+  const clean = String(filename || '').replace(/\.pdf$/i, '');
+  // Range like 1-10 or Ch 11-20
+  let m = clean.match(/(?:ch(?:apter|s)?[\s._-]*)?(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)/i);
+  if (m) {
+    const startNum = parseFloat(m[1]);
+    const endNum = parseFloat(m[2]);
+    if (!isNaN(startNum) && !isNaN(endNum) && endNum > startNum) {
+      return { number: startNum, endNumber: endNum, label: `${startNum}-${endNum}` };
+    }
+  }
+  m = clean.match(/(?:ch(?:apter)?[\s._-]*)(\d+(?:\.\d+)?)/i);
+  if (m) {
+    return { number: parseFloat(m[1]), endNumber: null, label: '' };
+  }
+  m = clean.match(/(\d+(?:\.\d+)?)/);
+  if (m) {
+    return { number: parseFloat(m[1]), endNumber: null, label: '' };
+  }
+  return null;
+}
+
+function buildCdnUrl(chatId, msgId) {
+  if (!chatId || String(chatId) === String(DEFAULT_CHAT_ID)) {
+    return `${CF_CDN_BASE}/tg-msg/${msgId}`;
+  }
+  return `${CF_CDN_BASE}/tg/${encodeURIComponent(chatId)}/${msgId}`;
+}
+
+async function fetchMangaSetuSeries() {
+  const res = await fetch(MANGASETU_GAS_URL, { redirect: 'follow' });
+  const data = await res.json();
+  if (!data || !data.ok || !Array.isArray(data.series)) {
+    throw new Error(data?.error || 'Could not load MangaSetu series DB');
+  }
+  return data.series;
+}
+
+async function saveMangaSetuSeries(series) {
+  const res = await fetch(MANGASETU_GAS_URL, {
+    method: 'POST',
+    redirect: 'follow',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'syncAdminState',
+      auth: { email: ADMIN_EMAIL, provider: 'google' },
+      series
+    })
+  });
+  const data = await res.json();
+  if (!data || !data.ok) {
+    throw new Error(data?.error || 'Apps Script syncAdminState failed');
+  }
+  return data;
+}
+
+async function sendMangaSetuPush(title, body, seriesId) {
+  try {
+    await fetch(`${CF_CDN_BASE}/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        auth: { email: ADMIN_EMAIL, provider: 'google' },
+        title,
+        body,
+        seriesId
+      })
+    });
+  } catch (err) {
+    console.warn('[Push Notify Error]', err.message);
+  }
+}
+
+function buildSeriesKeyboard(seriesList, page = 0) {
+  const PAGE_SIZE = 8;
+  const totalPages = Math.max(1, Math.ceil(seriesList.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const slice = seriesList.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const rows = slice.map((s, idx) => {
+    const globalIdx = safePage * PAGE_SIZE + idx;
+    const chCount = Array.isArray(s.chapters) ? s.chapters.length : 0;
+    const shortTitle = String(s.title || 'Untitled').slice(0, 38);
+    return [{ text: `📖 ${shortTitle} (${chCount})`, callback_data: `ms_add:${globalIdx}` }];
+  });
+
+  const nav = [];
+  if (safePage > 0) nav.push({ text: '⬅️ Prev', callback_data: `ms_page:${safePage - 1}` });
+  if (safePage < totalPages - 1) nav.push({ text: 'Next ➡️', callback_data: `ms_page:${safePage + 1}` });
+  if (nav.length) rows.push(nav);
+
+  rows.push([{ text: '❌ Cancel', callback_data: 'ms_cancel' }]);
+  return { inline_keyboard: rows };
+}
+
+async function handleLinksFromAdmin(chatId, userId, links) {
+  // Determine single link vs range (2 links)
+  const first = links[0];
+  const last = links.length >= 2 ? links[links.length - 1] : first;
+  const targetChatId = first.chatId || DEFAULT_CHAT_ID;
+
+  let startId = Math.min(first.msgId, last.msgId);
+  let endId = Math.max(first.msgId, last.msgId);
+  const span = endId - startId + 1;
+
+  if (span > 500) {
+    await sendTgText(
+      chatId,
+      `⚠️ Ek baar mein max 500 messages scan ho sakte hain (tumne ${span} ki range di hai). Chhote batch mein bhejo (jaise 1-200, phir 201-400).`
+    );
+    return;
+  }
+
+  const statusMsg = await sendTgText(
+    chatId,
+    span === 1
+      ? `⏳ Message #${startId} fetch kar raha hoon...`
+      : `⏳ Messages #${startId} se #${endId} (${span} slots) scan kar raha hoon...`
+  );
+  const statusMsgId = statusMsg?.result?.message_id;
+
+  try {
+    const c = await ensureClient();
+    const ids = [];
+    for (let id = startId; id <= endId; id++) ids.push(id);
+
+    const msgs = await fetchMessagesByIds(c, targetChatId, ids);
+    const pdfMsgs = msgs.filter(isPdfMessage).sort((a, b) => a.id - b.id);
+
+    if (!pdfMsgs.length) {
+      const errTxt = `❌ Messages #${startId}–#${endId} ke beech koi PDF file nahi mili.`;
+      if (statusMsgId) await editTgText(chatId, statusMsgId, errTxt);
+      else await sendTgText(chatId, errTxt);
+      return;
+    }
+
+    const items = pdfMsgs.map((m, idx) => {
+      const filename = getDocumentFilename(m) || `Chapter_${idx + 1}.pdf`;
+      const size = m.document && m.document.size ? Number(m.document.size) : 0;
+      const info = extractChapterInfo(filename);
+      const number = info && info.number !== null && !isNaN(info.number) ? info.number : idx + 1;
+      return {
+        msgId: m.id,
+        chatId: targetChatId,
+        filename,
+        size,
+        number,
+        endNumber: info ? info.endNumber : null,
+        label: info ? info.label : '',
+        url: buildCdnUrl(targetChatId, m.id)
+      };
+    });
+
+    items.sort((a, b) => a.number - b.number || a.msgId - b.msgId);
+
+    const seriesList = await fetchMangaSetuSeries();
+    pendingImports.set(String(userId), {
+      chatId,
+      items,
+      seriesCache: seriesList,
+      createdAt: Date.now()
+    });
+
+    const firstItem = items[0];
+    const lastItem = items[items.length - 1];
+    const totalMb = (items.reduce((s, it) => s + it.size, 0) / (1024 * 1024)).toFixed(1);
+
+    let summary = '';
+    if (items.length === 1) {
+      summary =
+        `✅ 1 PDF Ready!\n` +
+        `📄 File: ${firstItem.filename}\n` +
+        `🔢 Chapter: ${firstItem.label || firstItem.number} (${totalMb} MB)\n` +
+        `🔗 CDN: ${firstItem.url}\n\n` +
+        `👇 Kis series mein add karu? (1 tap mein set ho jayega):`;
+    } else {
+      summary =
+        `📦 ${items.length} PDFs Ready! (${totalMb} MB total)\n` +
+        `🟢 First: Ch ${firstItem.label || firstItem.number} (msg #${firstItem.msgId})\n` +
+        `🔵 Last: Ch ${lastItem.label || lastItem.number} (msg #${lastItem.msgId})\n\n` +
+        `👇 Kis series mein add karu? (1 tap mein saare ${items.length} chapters set ho jayenge):`;
+    }
+
+    const kb = buildSeriesKeyboard(seriesList, 0);
+    if (statusMsgId) await editTgText(chatId, statusMsgId, summary, kb);
+    else await sendTgText(chatId, summary, kb);
+  } catch (err) {
+    console.error('[Bot Import Error]', err);
+    const errTxt = `❌ Error: ${err.message || err}`;
+    if (statusMsgId) await editTgText(chatId, statusMsgId, errTxt);
+    else await sendTgText(chatId, errTxt);
+  }
+}
+
+async function handleBotUpdate(upd) {
+  // 1. Callback query (Series selection button)
+  if (upd.callback_query) {
+    const cq = upd.callback_query;
+    const fromId = String(cq.from?.id || '');
+    const chatId = cq.message?.chat?.id;
+    const msgId = cq.message?.message_id;
+    const data = String(cq.data || '');
+
+    if (!ADMIN_TG_IDS.includes(fromId)) {
+      await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id, text: 'Unauthorized', show_alert: true });
+      return;
+    }
+
+    const session = pendingImports.get(fromId);
+    if (data === 'ms_cancel') {
+      pendingImports.delete(fromId);
+      await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id, text: 'Cancelled' });
+      if (chatId && msgId) await editTgText(chatId, msgId, '❌ Import cancel kar diya.');
+      return;
+    }
+
+    if (!session) {
+      await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id, text: 'Session expired. Link dobara paste karo.', show_alert: true });
+      return;
+    }
+
+    if (data.startsWith('ms_page:')) {
+      const page = parseInt(data.split(':')[1], 10) || 0;
+      await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id });
+      const kb = buildSeriesKeyboard(session.seriesCache, page);
+      await tgBotApi('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: kb });
+      return;
+    }
+
+    if (data.startsWith('ms_add:')) {
+      const idx = parseInt(data.split(':')[1], 10);
+      const picked = session.seriesCache[idx];
+      if (!picked) {
+        await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id, text: 'Series not found' });
+        return;
+      }
+
+      await tgBotApi('answerCallbackQuery', { callback_query_id: cq.id, text: `Saving to ${picked.title}...` });
+      if (chatId && msgId) {
+        await editTgText(chatId, msgId, `⏳ ${session.items.length} chapter(s) "${picked.title}" mein save ho rahe hain...`);
+      }
+
+      try {
+        // Reload fresh DB before saving so we never overwrite concurrent edits
+        const freshSeries = await fetchMangaSetuSeries();
+        const target = freshSeries.find(s => s.id === picked.id);
+        if (!target) throw new Error('Series DB mein nahi mili');
+        if (!Array.isArray(target.chapters)) target.chapters = [];
+
+        const now = Date.now();
+        const ts4 = String(now).slice(-4);
+        let added = 0;
+        let replaced = 0;
+
+        session.items.forEach((it, i) => {
+          const existingIdx = target.chapters.findIndex(
+            ch => Number(ch.number) === Number(it.number) && String(ch.label || '') === String(it.label || '')
+          );
+          const chObj = {
+            id: existingIdx >= 0 ? target.chapters[existingIdx].id : `${target.id}-ch-${it.number}-${ts4}-${i}`,
+            number: it.number,
+            label: it.label || '',
+            title: existingIdx >= 0 ? String(target.chapters[existingIdx].title || '') : '',
+            views: existingIdx >= 0 ? Number(target.chapters[existingIdx].views || 0) : 0,
+            createdAt: now + i,
+            pages: [it.url]
+          };
+          if (existingIdx >= 0) {
+            target.chapters[existingIdx] = chObj;
+            replaced++;
+          } else {
+            target.chapters.push(chObj);
+            added++;
+          }
+        });
+
+        // Sort newest chapter first (same order as MangaSetu Admin Studio)
+        target.chapters.sort((a, b) => Number(b.number) - Number(a.number));
+        target.updatedAt = now;
+
+        await saveMangaSetuSeries(freshSeries);
+        pendingImports.delete(fromId);
+
+        // Send 1 clean push notification if new chapters were added
+        if (added > 0) {
+          const firstIt = session.items[0];
+          const lastIt = session.items[session.items.length - 1];
+          const notifBody =
+            added === 1
+              ? `Chapter ${firstIt.label || firstIt.number} is now live!`
+              : `${added} New Chapters Added (Ch ${firstIt.label || firstIt.number} – ${lastIt.label || lastIt.number})!`;
+          await sendMangaSetuPush(`🔥 ${target.title}`, notifBody, target.id);
+        }
+
+        const doneMsg =
+          `✅ Done! "${target.title}" updated!\n` +
+          `➕ New Added: ${added}\n` +
+          `🔄 Replaced/Migrated: ${replaced}\n` +
+          `📚 Total Chapters: ${target.chapters.length}` +
+          (added > 0 ? `\n🔔 Push notification sent!` : '');
+        if (chatId && msgId) await editTgText(chatId, msgId, doneMsg);
+        else await sendTgText(chatId, doneMsg);
+      } catch (err) {
+        console.error('[Bot Save Error]', err);
+        const failMsg = `❌ Save fail hua: ${err.message || err}`;
+        if (chatId && msgId) await editTgText(chatId, msgId, failMsg);
+        else await sendTgText(chatId, failMsg);
+      }
+    }
+    return;
+  }
+
+  // 2. Normal DM message from admin
+  const msg = upd.message;
+  if (!msg || !msg.chat || msg.chat.type !== 'private') return;
+  const fromId = String(msg.from?.id || '');
+  const chatId = msg.chat.id;
+  if (!ADMIN_TG_IDS.includes(fromId)) {
+    return; // Silently ignore non-admins
+  }
+
+  const text = String(msg.text || msg.caption || '').trim();
+  if (!text) return;
+
+  if (text === '/start' || text === '/help') {
+    await sendTgText(
+      chatId,
+      `🤖 MangaSetu Auto-Import Bot Ready!\n\n` +
+        `1️⃣ Single Chapter Add:\n` +
+        `Channel se 1 PDF ka link copy karke yahan paste karo:\n` +
+        `https://t.me/c/6077996734/5\n\n` +
+        `2️⃣ Bulk Range Add (e.g. Ch 1 se 100):\n` +
+        `Chapter 1 aur Chapter 100 dono ke link ek hi message mein paste kar do:\n` +
+        `https://t.me/c/6077996734/5\n` +
+        `https://t.me/c/6077996734/104\n\n` +
+        `Bot beech ke saare PDFs khud fetch karega — bas series tap karo aur sab MangaSetu app mein live ho jayenge!\n\n` +
+        `Commands: /series | /cancel`
+    );
+    return;
+  }
+
+  if (text === '/cancel') {
+    pendingImports.delete(fromId);
+    await sendTgText(chatId, '✅ Pending import clear kar diya.');
+    return;
+  }
+
+  if (text === '/series') {
+    try {
+      const list = await fetchMangaSetuSeries();
+      const lines = list.map((s, i) => `${i + 1}. ${s.title} (${(s.chapters || []).length} ch)`);
+      await sendTgText(chatId, `📚 MangaSetu Series (${list.length}):\n\n${lines.join('\n')}`.slice(0, 4000));
+    } catch (err) {
+      await sendTgText(chatId, `❌ Error: ${err.message}`);
+    }
+    return;
+  }
+
+  const links = parseTelegramLinks(text);
+  if (links.length > 0) {
+    await handleLinksFromAdmin(chatId, fromId, links);
+    return;
+  }
+
+  await sendTgText(
+    chatId,
+    `💡 Channel ka message link paste karo (1 link single chapter ke liye, ya 2 links start-to-end bulk range ke liye).\nExample:\nhttps://t.me/c/6077996734/5\nhttps://t.me/c/6077996734/104`
+  );
+}
+
+async function startBotPolling() {
+  if (!BOT_TOKEN || botPollingActive) return;
+  botPollingActive = true;
+  console.log('[MangaSetu Bot] Starting Telegram Bot API polling...');
+
+  while (botPollingActive) {
+    try {
+      const res = await fetch(
+        `https://api.telegram.org/bot${BOT_TOKEN}/getUpdates?timeout=25&offset=${botUpdateOffset}&allowed_updates=${encodeURIComponent(
+          JSON.stringify(['message', 'callback_query'])
+        )}`
+      );
+      const data = await res.json();
+      if (data && data.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          botUpdateOffset = Math.max(botUpdateOffset, Number(upd.update_id) + 1);
+          handleBotUpdate(upd).catch(err => console.error('[Bot Update Err]', err));
+        }
+      } else if (data && data.error_code === 409) {
+        // Another instance restarting during Render zero-downtime deploy; wait 3s
+        await new Promise(r => setTimeout(r, 3000));
+      } else {
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    } catch (err) {
+      console.warn('[Bot Poll Warn]', err.message);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+}
+
+// Self-warm GramJS + start Bot polling on startup
+ensureClient().catch(err => console.warn('[Startup GramJS]', err.message));
+startBotPolling();
+
+// Internal 10-minute heartbeat to keep MTProto connection alive
 setInterval(() => {
   if (API_ID && API_HASH && BOT_TOKEN) {
     ensureClient().catch(() => {});
@@ -161,5 +661,5 @@ setInterval(() => {
 }, 10 * 60 * 1000);
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.0] Listening on port ${PORT}`);
 });
