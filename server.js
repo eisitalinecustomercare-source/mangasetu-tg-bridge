@@ -19,7 +19,7 @@ const ADMIN_TG_IDS = String(process.env.ADMIN_TG_IDS || '5195665501')
   .filter(Boolean);
 const MANGASETU_GAS_URL = String(
   process.env.MANGASETU_GAS_URL ||
-    'https://script.google.com/macros/s/AKfycbxplnf7Kpz1397ZhwiN4syHz1edgZFThXYBXHA2ntUPjrWdQcaREXCNKPMR91c4MyyA/exec'
+    'https://script.google.com/macros/s/AKfycbxgNVP1A4Pk02ijhHJ_ucY9r8FdIh6psN4tK6OB9n4qmWcrxMwJ76P5_dxPHQryGKVQ/exec'
 ).trim();
 const CF_CDN_BASE = String(
   process.env.CF_CDN_BASE || 'https://mangasetu-cdn.eisitalinecustomercare.workers.dev'
