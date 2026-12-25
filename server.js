@@ -85,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.3.0',
+    version: '2.3.1',
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
@@ -311,7 +311,7 @@ async function saveMangaSetuSeries(series) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       action: 'syncAdminState',
-      auth: { email: ADMIN_EMAIL, provider: 'google' },
+      auth: { email: ADMIN_EMAIL, provider: 'google', bridgeSecret: BRIDGE_SECRET },
       series
     })
   });
@@ -328,7 +328,7 @@ async function sendMangaSetuPush(title, body, seriesId) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        auth: { email: ADMIN_EMAIL, provider: 'google' },
+        auth: { email: ADMIN_EMAIL, provider: 'google', bridgeSecret: BRIDGE_SECRET },
         title,
         body,
         seriesId
@@ -563,7 +563,8 @@ async function handleBotUpdate(upd) {
         const doneMsg =
           `✅ Done! "${target.title}" updated!\n` +
           `➕ New Added: ${added}\n` +
-          `🔄 Replaced/Migrated: ${replaced}` +
+          `🔄 Replaced/Migrated: ${replaced}\n` +
+          `📚 Total Chapters: ${target.chapters.length}` +
           (added > 0 ? `\n🔔 Push notification sent!` : '');
         if (chatId && msgId) await editTgText(chatId, msgId, doneMsg);
         else await sendTgText(chatId, doneMsg);
@@ -940,5 +941,5 @@ app.get('/tg-scan', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.3] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.3.1] Listening on port ${PORT}`);
 });
