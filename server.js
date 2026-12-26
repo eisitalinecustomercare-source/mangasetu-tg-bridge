@@ -85,7 +85,8 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.3.1',
+    version: '2.4.0',
+    webp: Boolean(_sharpReady),
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     configured: Boolean(API_ID && API_HASH && BOT_TOKEN),
@@ -847,12 +848,106 @@ function checkBridgeSecret(req) {
   return hdr === BRIDGE_SECRET;
 }
 
+// ==================== WEBP COMPRESSION ENGINE (v2.4.0, sharp + JPEG fallback) ====================
+let _sharpMod = null;
+let _sharpReady = false;
+let _sharpInitPromise = null;
+
+async function getSharp() {
+  if (_sharpMod) return _sharpMod;
+  if (_sharpInitPromise) return _sharpInitPromise;
+  _sharpInitPromise = (async () => {
+    try {
+      const mod = await import('sharp');
+      _sharpMod = mod.default || mod;
+      _sharpReady = true;
+      console.log('[MangaSetu Bridge] sharp WebP engine enabled!');
+      return _sharpMod;
+    } catch (err) {
+      _sharpReady = false;
+      console.warn('[MangaSetu Bridge] sharp not installed; serving JPEG fallback:', err.message);
+      return null;
+    }
+  })();
+  return _sharpInitPromise;
+}
+// Warm up sharp check at startup
+getSharp().catch(() => {});
+
+const WEBP_MEM_MAX_BYTES = 45 * 1024 * 1024;
+const _webpPageMem = new Map(); // key -> { buf, ct, fmt, size, lastUsed }
+let _webpPageMemBytes = 0;
+
+function putWebpPageMem(key, entry) {
+  if (_webpPageMem.has(key)) {
+    _webpPageMemBytes -= _webpPageMem.get(key).size;
+    _webpPageMem.delete(key);
+  }
+  _webpPageMem.set(key, entry);
+  _webpPageMemBytes += entry.size;
+  if (_webpPageMemBytes > WEBP_MEM_MAX_BYTES) {
+    const oldest = [..._webpPageMem.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+    for (const [k, v] of oldest) {
+      if (_webpPageMemBytes <= WEBP_MEM_MAX_BYTES * 0.8) break;
+      _webpPageMem.delete(k);
+      _webpPageMemBytes -= v.size;
+    }
+  }
+}
+
+async function convertJpegToWebpBuf(jpegBuf, quality = 78) {
+  const sharpFn = await getSharp();
+  if (!sharpFn || !jpegBuf || jpegBuf.length < 16384) return null;
+  const q = Math.max(50, Math.min(92, parseInt(String(quality || 78), 10) || 78));
+  try {
+    const out = await sharpFn(jpegBuf)
+      .webp({ quality: q, effort: 2, smartSubsample: true })
+      .toBuffer();
+    if (out && out.length > 1024 && out.length < jpegBuf.length) {
+      return out;
+    }
+    return null;
+  } catch (err) {
+    console.warn('[WebP Convert Warn]', err.message);
+    return null;
+  }
+}
+
+app.post(
+  '/webp',
+  express.raw({ type: ['image/jpeg', 'image/png', 'application/octet-stream'], limit: '15mb' }),
+  async (req, res) => {
+    if (!checkBridgeSecret(req)) {
+      return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    const sharpFn = await getSharp();
+    if (!sharpFn) {
+      return res.status(503).json({ ok: false, error: 'sharp not installed' });
+    }
+    const input = req.body;
+    if (!Buffer.isBuffer(input) || input.length < 1024) {
+      return res.status(400).json({ ok: false, error: 'Empty or invalid image body' });
+    }
+    const q = Math.max(50, Math.min(92, parseInt(String(req.query.q || '78'), 10) || 78));
+    const webp = await convertJpegToWebpBuf(input, q);
+    if (!webp) {
+      return res.status(204).end();
+    }
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Content-Length', String(webp.length));
+    res.setHeader('X-MangaSetu-Format', 'webp');
+    res.setHeader('X-Original-Bytes', String(input.length));
+    res.setHeader('X-WebP-Bytes', String(webp.length));
+    return res.end(webp);
+  }
+);
+
 app.get('/pdf-meta', async (req, res) => {
   try {
     const meta = await ensurePdfCached(req);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('X-MangaSetu-Origin', 'render-bridge');
-    return res.json({ ok: true, pages: meta.streams.length, mode: 'stream', encoding: 'jpeg', sizeBytes: meta.size, origin: 'render-bridge' });
+    return res.json({ ok: true, pages: meta.streams.length, mode: 'stream', encoding: _sharpReady ? 'webp' : 'jpeg', sizeBytes: meta.size, origin: 'render-bridge' });
   } catch (e) {
     return res.status(e.status || 500).json({ ok: false, fallback: 'pdf', error: String(e.message || e) });
   }
@@ -864,6 +959,21 @@ app.get('/pdf-page/:pageNum', async (req, res) => {
     if (!p || p < 1) return res.status(400).send('Invalid page number');
     const meta = await ensurePdfCached(req);
     if (p > meta.streams.length) return res.status(404).send('Page out of range');
+
+    const wantJpeg = String(req.query.fmt || '').toLowerCase() === 'jpeg';
+    const q = Math.max(50, Math.min(92, parseInt(String(req.query.q || '78'), 10) || 78));
+    const memKey = `${meta.filePath}:${p}:${wantJpeg ? 'jpg' : 'webp'}:${q}`;
+    const hit = _webpPageMem.get(memKey);
+    if (hit) {
+      hit.lastUsed = Date.now();
+      res.setHeader('Content-Type', hit.ct);
+      res.setHeader('Content-Length', String(hit.buf.length));
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('X-MangaSetu-Origin', 'render-bridge-mem');
+      res.setHeader('X-MangaSetu-Format', hit.fmt);
+      return res.end(hit.buf);
+    }
+
     const s = meta.streams[p - 1];
     const len = s.end - s.start;
     const fh = await fs.promises.open(meta.filePath, 'r');
@@ -873,12 +983,27 @@ app.get('/pdf-page/:pageNum', async (req, res) => {
     } finally {
       await fh.close();
     }
-    const out = s.a85 ? decodeAscii85Node(slice, 0, slice.length) : slice;
-    res.setHeader('Content-Type', 'image/jpeg');
-    res.setHeader('Content-Length', String(out.length));
+    const jpgBuf = s.a85 ? decodeAscii85Node(slice, 0, slice.length) : slice;
+
+    let finalBuf = jpgBuf;
+    let ct = 'image/jpeg';
+    let fmt = 'jpeg';
+    if (!wantJpeg) {
+      const webpBuf = await convertJpegToWebpBuf(jpgBuf, q);
+      if (webpBuf) {
+        finalBuf = webpBuf;
+        ct = 'image/webp';
+        fmt = 'webp';
+      }
+    }
+
+    putWebpPageMem(memKey, { buf: finalBuf, ct, fmt, size: finalBuf.length, lastUsed: Date.now() });
+    res.setHeader('Content-Type', ct);
+    res.setHeader('Content-Length', String(finalBuf.length));
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('X-MangaSetu-Origin', 'render-bridge');
-    return res.end(out);
+    res.setHeader('X-MangaSetu-Format', fmt);
+    return res.end(finalBuf);
   } catch (e) {
     return res.status(e.status || 500).json({ ok: false, error: String(e.message || e) });
   }
@@ -941,5 +1066,5 @@ app.get('/tg-scan', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.3.1] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.4.0] Listening on port ${PORT}`);
 });
