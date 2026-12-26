@@ -85,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.4.1',
+    version: '2.4.3',
     webp: Boolean(_sharpReady),
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -799,26 +799,16 @@ async function ensurePdfCached(req) {
     const filePath = path.join(PDF_CACHE_DIR, `${hash}.pdf`);
     let buf = null;
     if (tgMsg) {
-      // Fast path: fetch from Cloudflare Edge Cache (~2s for 41 MB vs ~40s over MTProto!)
-      try {
-        const cfPath = tgChat ? `/tg/${encodeURIComponent(tgChat)}/${encodeURIComponent(tgMsg)}` : `/tg-msg/${encodeURIComponent(tgMsg)}`;
-        const cfCtrl = new AbortController();
-        const cfTimer = setTimeout(() => cfCtrl.abort(), 20000);
-        const cfResp = await fetch(`${CF_CDN_BASE}${cfPath}`, { redirect: 'follow', signal: cfCtrl.signal });
-        clearTimeout(cfTimer);
-        if (cfResp.ok) {
-          const arr = await cfResp.arrayBuffer();
-          if (arr && arr.byteLength > 1000) buf = Buffer.from(arr);
-        }
-      } catch {}
-      // Fallback: direct Telegram MTProto download
-      if (!buf) {
-        const c = await ensureClient();
-        const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
-        if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
-        buf = await c.downloadMedia(msg, {});
-        if (!Buffer.isBuffer(buf)) buf = Buffer.from(buf);
+      // Direct Telegram MTProto download in 512 KB chunks (v2.4.3):
+      // Eliminates the 20s self-loop timeout (Render -> CF -> Render) that made >35 MB volumes take 54s!
+      const c = await ensureClient();
+      const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
+      if (!msg || !msg.media) throw Object.assign(new Error('Telegram message/media not found'), { status: 404 });
+      const chunks = [];
+      for await (const chunk of c.iterDownload({ file: msg.media, requestSize: 512 * 1024 })) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
+      buf = Buffer.concat(chunks);
     } else {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 45000);
@@ -914,12 +904,17 @@ async function convertJpegToWebpBuf(jpegBuf, quality = 78) {
   }
 }
 
+let _webpBusy = false;
 app.post(
   '/webp',
   express.raw({ type: ['image/jpeg', 'image/png', 'application/octet-stream'], limit: '15mb' }),
   async (req, res) => {
     if (!checkBridgeSecret(req)) {
       return res.status(401).json({ ok: false, error: 'Unauthorized' });
+    }
+    // Zero-stall guard: if Render 0.1 vCPU is already converting 1 page, bail out in <1ms!
+    if (_webpBusy) {
+      return res.status(204).end();
     }
     const sharpFn = await getSharp();
     if (!sharpFn) {
@@ -929,17 +924,22 @@ app.post(
     if (!Buffer.isBuffer(input) || input.length < 1024) {
       return res.status(400).json({ ok: false, error: 'Empty or invalid image body' });
     }
-    const q = Math.max(50, Math.min(92, parseInt(String(req.query.q || '78'), 10) || 78));
-    const webp = await convertJpegToWebpBuf(input, q);
-    if (!webp) {
-      return res.status(204).end();
+    const q = Math.max(50, Math.min(92, parseInt(String(req.query.q || '70'), 10) || 70));
+    _webpBusy = true;
+    try {
+      const webp = await convertJpegToWebpBuf(input, q);
+      if (!webp) {
+        return res.status(204).end();
+      }
+      res.setHeader('Content-Type', 'image/webp');
+      res.setHeader('Content-Length', String(webp.length));
+      res.setHeader('X-MangaSetu-Format', 'webp');
+      res.setHeader('X-Original-Bytes', String(input.length));
+      res.setHeader('X-WebP-Bytes', String(webp.length));
+      return res.end(webp);
+    } finally {
+      _webpBusy = false;
     }
-    res.setHeader('Content-Type', 'image/webp');
-    res.setHeader('Content-Length', String(webp.length));
-    res.setHeader('X-MangaSetu-Format', 'webp');
-    res.setHeader('X-Original-Bytes', String(input.length));
-    res.setHeader('X-WebP-Bytes', String(webp.length));
-    return res.end(webp);
   }
 );
 
@@ -1067,5 +1067,5 @@ app.get('/tg-scan', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.4.1] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.4.3] Listening on port ${PORT}`);
 });
