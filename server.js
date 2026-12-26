@@ -9,6 +9,7 @@ const PORT = Number(process.env.PORT || 7860);
 const API_ID = Number(process.env.TG_API_ID || 0);
 const API_HASH = String(process.env.TG_API_HASH || '').trim();
 const BOT_TOKEN = String(process.env.TG_BOT_TOKEN || '').trim();
+const TG_SESSION = String(process.env.TG_SESSION || '').trim();
 const DEFAULT_CHAT_ID = String(process.env.TG_CHANNEL_ID || '').trim();
 const BRIDGE_SECRET = String(process.env.BRIDGE_SECRET || '').trim();
 
@@ -42,19 +43,31 @@ async function ensureClient() {
     if (!API_ID || !API_HASH || !BOT_TOKEN) {
       throw new Error('Missing TG_API_ID, TG_API_HASH, or TG_BOT_TOKEN environment variables');
     }
-    const session = new StringSession('');
+    const session = new StringSession(TG_SESSION);
     const c = new TelegramClient(session, API_ID, API_HASH, {
       connectionRetries: 5,
       autoReconnect: true,
       useWSS: false
     });
-    await c.start({
-      botAuthToken: BOT_TOKEN
-    });
+    let reused = false;
+    if (TG_SESSION) {
+      await c.connect();
+      reused = await c.checkAuthorization();
+    }
+    if (!reused) {
+      await c.start({
+        botAuthToken: BOT_TOKEN
+      });
+      const saved = c.session.save();
+      if (saved) {
+        console.log('[TG_SESSION] Copy this exact string into Render Env Var TG_SESSION (prevents FloodWait on restart):');
+        console.log(saved);
+      }
+    }
     client = c;
     clientReady = true;
     lastError = '';
-    console.log('[MangaSetu Bridge] GramJS MTProto connected as bot!');
+    console.log(`[MangaSetu Bridge] GramJS MTProto connected as bot! (session=${reused ? 'reused' : 'fresh-login'})`);
     return client;
   })();
 
@@ -85,7 +98,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.4.3',
+    version: '2.4.4',
     webp: Boolean(_sharpReady),
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -799,7 +812,7 @@ async function ensurePdfCached(req) {
     const filePath = path.join(PDF_CACHE_DIR, `${hash}.pdf`);
     let buf = null;
     if (tgMsg) {
-      // Direct Telegram MTProto download in 512 KB chunks (v2.4.3):
+      // Direct Telegram MTProto download in 512 KB chunks (v2.4.4):
       // Eliminates the 20s self-loop timeout (Render -> CF -> Render) that made >35 MB volumes take 54s!
       const c = await ensureClient();
       const msg = await fetchMessageById(c, tgChat || DEFAULT_CHAT_ID, parseInt(tgMsg, 10));
@@ -1067,5 +1080,5 @@ app.get('/tg-scan', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.4.3] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.4.4] Listening on port ${PORT}`);
 });
