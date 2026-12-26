@@ -85,7 +85,7 @@ app.get(['/', '/health', '/ping'], async (req, res) => {
   res.json({
     ok: true,
     service: 'mangasetu-tg-bridge',
-    version: '2.4.0',
+    version: '2.4.1',
     webp: Boolean(_sharpReady),
     connected: Boolean(client && clientReady && client.connected),
     uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
@@ -860,6 +860,7 @@ async function getSharp() {
     try {
       const mod = await import('sharp');
       _sharpMod = mod.default || mod;
+      try { _sharpMod.concurrency(1); _sharpMod.cache(false); } catch {}
       _sharpReady = true;
       console.log('[MangaSetu Bridge] sharp WebP engine enabled!');
       return _sharpMod;
@@ -901,7 +902,7 @@ async function convertJpegToWebpBuf(jpegBuf, quality = 78) {
   const q = Math.max(50, Math.min(92, parseInt(String(quality || 78), 10) || 78));
   try {
     const out = await sharpFn(jpegBuf)
-      .webp({ quality: q, effort: 2, smartSubsample: true })
+      .webp({ quality: q, effort: 1, smartSubsample: true })
       .toBuffer();
     if (out && out.length > 1024 && out.length < jpegBuf.length) {
       return out;
@@ -1066,5 +1067,5 @@ app.get('/tg-scan', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[MangaSetu Bridge v2.4.0] Listening on port ${PORT}`);
+  console.log(`[MangaSetu Bridge v2.4.1] Listening on port ${PORT}`);
 });
